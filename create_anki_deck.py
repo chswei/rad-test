@@ -1,7 +1,7 @@
 import pymupdf as fitz
 import genanki
 from PIL import Image
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import glob
 import hashlib
 import os
@@ -10,6 +10,7 @@ import shutil
 import sys
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -24,13 +25,27 @@ from rich.table import Table
 # --- 組態設定 ---
 INPUT_DIR = "input"
 OUTPUT_DIR = "output"
-ANKI_MODEL_NAME_PREFIX = "放射科閱片圖對圖模型"
+# 所有牌組共用同一個筆記類型。ID、名稱、欄位與模板請保持固定，
+# 否則 Anki 匯入時會產生另一個筆記類型。
+ANKI_MODEL_ID = 1702026050
+ANKI_MODEL_NAME = "放射科閱片圖對圖模型"
 EXPECTED_CARDS = 50
 # Anki 會依裝置大小縮放圖片；180 DPI 可在細節與檔案大小間取得平衡，
 # JPEG 則能大幅減少放射科影像相較於 PNG 所佔的容量。
 IMAGE_DPI = 180
 IMAGE_JPEG_QUALITY = 90
 IMAGE_EXTENSION = ".jpg"
+
+# 題號標記：Q01、A5、Q013(1/2)、Q11-1/2、Q1.、Q2: 等
+MARKER_PATTERN = re.compile(
+    r"^([QA])(\d{1,3})(?:-\d+(?:/\d+)?|\(\d+(?:/\d+)?\))?[.:：、]?$", re.IGNORECASE
+)
+# 特殊答案格式：編號:xx（排除「病歷編號:123」這類其他編號）
+SPECIAL_ANSWER_PATTERN = re.compile(r"(?:(?<![\u4e00-\u9fff])|(?<=出題)|(?<=題目))編號[:：](\d{1,3})(?!\d)")
+# 題號標記必須位於頁面左上角的這個比例範圍內，避免誤認內文的 Q1、A1
+MARKER_AREA_RATIO = 0.25
+# 字高達主標記的這個比例，才視為可能是另一題的標記
+SIMILAR_MARKER_HEIGHT_RATIO = 0.9
 console = Console()
 
 STEP_FIND_REGIONS = "find_regions"
@@ -51,10 +66,18 @@ class CardReport:
     missing_answers: list[str]
     missing_questions: list[str]
     wrong_card_count: bool
+    warnings: list[str] = field(default_factory=list)
+    error: str | None = None
 
     @property
     def success(self):
-        return not self.missing_answers and not self.missing_questions and not self.wrong_card_count
+        return not (
+            self.missing_answers
+            or self.missing_questions
+            or self.wrong_card_count
+            or self.warnings
+            or self.error
+        )
 
 
 @dataclass
@@ -73,7 +96,13 @@ def stable_anki_id(value, namespace=""):
     return stable_id or 1
 
 
-def build_card_report(question_images, answer_images, expected_cards=EXPECTED_CARDS):
+def anki_deck_name(file_stem):
+    """取檔名中的 YYYYMMDD 作為 Anki 牌組名；檔名沒有日期時沿用檔名。"""
+    match = re.search(r"(?<!\d)20\d{6}(?!\d)", file_stem)
+    return match.group() if match else file_stem
+
+
+def build_card_report(question_images, answer_images, expected_cards=EXPECTED_CARDS, warnings=()):
     paired_nums = set(question_images) & set(answer_images)
     missing_answers = sorted(set(question_images) - set(answer_images))
     missing_questions = sorted(set(answer_images) - set(question_images))
@@ -85,11 +114,15 @@ def build_card_report(question_images, answer_images, expected_cards=EXPECTED_CA
         missing_answers=missing_answers,
         missing_questions=missing_questions,
         wrong_card_count=wrong_card_count,
+        warnings=list(warnings),
     )
 
 
 def print_card_report(report, output_console=None):
     output_console = output_console or console
+    if report.error:
+        output_console.print(f"[bold red]處理失敗:[/] {escape(report.error)}")
+        return
     if report.missing_answers:
         output_console.print(f"[bold red]缺少答案的題號:[/] {', '.join(report.missing_answers)}")
     if report.missing_questions:
@@ -99,6 +132,8 @@ def print_card_report(report, output_console=None):
             f"[bold yellow]警告:[/] 最終產生的卡片數量為 {report.num_cards}，"
             f"不等於預期的 {EXPECTED_CARDS} 張。請檢查原檔案格式。"
         )
+    for warning in report.warnings:
+        output_console.print(f"[bold yellow]警告:[/] {escape(warning)}")
 
 
 def build_progress(console):
@@ -167,11 +202,11 @@ def render_summary_table(results, output_console):
     output_console.print(table)
 
 
-def build_anki_model(deck_name):
-    model_id = stable_anki_id(deck_name, "image_model_v8")
+def build_anki_model():
+    """建立所有牌組共用的固定筆記類型。"""
     return genanki.Model(
-        model_id,
-        f"{ANKI_MODEL_NAME_PREFIX} - {deck_name}",
+        ANKI_MODEL_ID,
+        ANKI_MODEL_NAME,
         fields=[{'name': 'QuestionImage'}, {'name': 'AnswerImage'}],
         templates=[{
             'name': 'Card 1',
@@ -188,6 +223,7 @@ def build_anki_model(deck_name):
   padding: 0;
   text-align: center;
   background: #111;
+  color: #eee;
 }
 img {
   display: block;
@@ -208,67 +244,95 @@ hr {
 """)
 
 
+def find_marker_candidates(page, texts):
+    """從 (文字, 外框) 列表找出題號，返回可依「在左上角、字大、靠上、靠左」排序的候選。"""
+    candidates = []
+    for text, (x0, y0, _x1, y1) in texts:
+        match = MARKER_PATTERN.match(text)
+        if not match:
+            continue
+        in_marker_area = (
+            x0 < page.rect.width * MARKER_AREA_RATIO and y0 < page.rect.height * MARKER_AREA_RATIO
+        )
+        kind, num = match.group(1).lower(), f"{int(match.group(2)):02d}"
+        candidates.append((in_marker_area, y1 - y0, -y0, -x0, kind, num))
+    return candidates
+
+
+def find_page_marker(page):
+    """
+    找出一頁的主標記，返回 (類型, 題號, 其他疑似題號)；找不到時返回 None。
+
+    只看左上角，並取字最大的標記，內文的「Q1: What sign?」或「A1 segment」不會被當成題號。
+    """
+    candidates = find_marker_candidates(page, [(w[4], w[:4]) for w in page.get_text("words")])
+    if not any(c[0] for c in candidates):
+        # 標記可能與相鄰文字框黏成一個字（如 Q11-2/248y/o），改用文字區段判讀
+        spans = [
+            (span["text"].strip(), span["bbox"])
+            for block in page.get_text("dict")["blocks"]
+            for line in block.get("lines", [])
+            for span in line["spans"]
+        ]
+        candidates += find_marker_candidates(page, spans)
+
+    main = max((c for c in candidates if c[0]), default=None)
+    if main:
+        _, height, _, _, kind, num = main
+        others = {
+            f"{c[4].upper()}{c[5]}"
+            for c in candidates
+            if c[4:] != (kind, num) and c[1] >= height * SIMILAR_MARKER_HEIGHT_RATIO
+        }
+        return kind, num, sorted(others)
+
+    special_match = SPECIAL_ANSWER_PATTERN.search(page.get_text("text"))
+    if special_match:
+        return "a", f"{int(special_match.group(1)):02d}", []
+    return None
+
+
 def find_markers_and_regions(doc):
     """
-    解析PDF，找到Q/A標記，並計算每個標記對應的內容區域。
-    返回一個字典，將題號映射到一個包含 (頁碼, 截圖區域) 的列表。
+    依每頁的主標記，將整頁歸給對應的問題或答案。
+
+    返回 (問題區域, 答案區域, 警告)，區域為題號對應到 (頁碼, 截圖區域) 列表的字典。
     """
-    q_regions = {}
-    a_regions = {}
-    pattern_suffix = r"(?:-\d+|\s*\(\d+(?:\/\d+)?\))?"
-    q_pattern = re.compile(r"^Q(\d{1,3})" + pattern_suffix + r"$", re.IGNORECASE)
-    a_pattern = re.compile(r"^A(\d{1,3})" + pattern_suffix + r"$", re.IGNORECASE)
-    # 特殊格式: 編號:xx
-    a_special_pattern = re.compile(r"編號[:：](\d{1,3})", re.IGNORECASE)
+    regions = {"q": {}, "a": {}}
+    warnings = []
 
     for i, page in enumerate(doc):
-        # 優先處理特殊答案格式
-        text = page.get_text("text")
-        a_special_match = a_special_pattern.search(text)
-        if a_special_match:
-            num = str(int(a_special_match.group(1))).zfill(2)
-            if num not in a_regions:
-                a_regions[num] = []
-            a_regions[num].append((i, page.rect))
+        marker = find_page_marker(page)
+        if marker is None:
+            # 第一個標記之前的頁面視為封面
+            if regions["q"] or regions["a"]:
+                warnings.append(f"第 {i + 1} 頁找不到題號，未放入任何卡片。")
             continue
 
-        # 標準格式處理
-        words = page.get_text("words")
-        markers = []
-        for word in words:
-            text = word[4]
-            bbox = fitz.Rect(word[:4])
-            q_match = q_pattern.match(text)
-            a_match = a_pattern.match(text)
-            
-            if q_match:
-                num = str(int(q_match.group(1))).zfill(2)
-                markers.append({'type': 'q', 'num': num, 'bbox': bbox})
-            elif a_match:
-                num = str(int(a_match.group(1))).zfill(2)
-                markers.append({'type': 'a', 'num': num, 'bbox': bbox})
+        kind, num, others = marker
+        if others:
+            warnings.append(
+                f"第 {i + 1} 頁歸為 {kind.upper()}{num}，但同頁還有疑似題號: {', '.join(others)}。"
+            )
+        regions[kind].setdefault(num, []).append((i, page.rect))
 
-        if not markers:
-            continue
+    for kind, items in regions.items():
+        for num, pages in sorted(items.items()):
+            page_nums = [page_index + 1 for page_index, _ in pages]
+            if page_nums[-1] - page_nums[0] != len(page_nums) - 1:
+                warnings.append(
+                    f"{kind.upper()}{num} 的頁面不連續: 第 {', '.join(map(str, page_nums))} 頁。"
+                )
 
-        markers.sort(key=lambda m: m['bbox'].y0)
+    return regions["q"], regions["a"], warnings
 
-        for j, marker in enumerate(markers):
-            top = marker['bbox'].y0
-            bottom = markers[j+1]['bbox'].y0 if j + 1 < len(markers) else page.rect.height
-            crop_box = fitz.Rect(0, top, page.rect.width, bottom)
-            
-            target_dict = q_regions if marker['type'] == 'q' else a_regions
-            if marker['num'] not in target_dict:
-                target_dict[marker['num']] = []
-            target_dict[marker['num']].append((i, crop_box))
-            
-    return q_regions, a_regions
 
 def extract_images(doc, regions_dict, prefix, temp_dir, deck_name):
     """根據提供的區域列表，從PDF中精準截圖，並使用唯一檔名。"""
     image_map = {}
     media_paths = []
+    # 避免引號等字元破壞卡片的 <img> 標籤
+    media_prefix = re.sub(r"""[\\/:*?"'<>|&#%]""", "_", deck_name)
 
     for item_num, regions in sorted(regions_dict.items()):
         image_paths = []
@@ -282,7 +346,7 @@ def extract_images(doc, regions_dict, prefix, temp_dir, deck_name):
             # --- 修正: 使用 deck_name 作為前綴，確保檔名唯一 ---
             temp_img_path = os.path.join(
                 temp_dir,
-                f"temp_{deck_name}_{prefix}{item_num}_{i}{IMAGE_EXTENSION}",
+                f"temp_{media_prefix}_{prefix}{item_num}_{i}{IMAGE_EXTENSION}",
             )
             pix.save(temp_img_path, jpg_quality=IMAGE_JPEG_QUALITY)
             image_paths.append(temp_img_path)
@@ -291,7 +355,7 @@ def extract_images(doc, regions_dict, prefix, temp_dir, deck_name):
             continue
 
         # --- 修正: 最終檔名也包含唯一前綴 ---
-        final_image_filename = f"{deck_name}_{prefix}{item_num}{IMAGE_EXTENSION}"
+        final_image_filename = f"{media_prefix}_{prefix}{item_num}{IMAGE_EXTENSION}"
         final_image_path = os.path.join(temp_dir, final_image_filename)
 
         if len(image_paths) > 1:
@@ -325,9 +389,11 @@ def extract_images(doc, regions_dict, prefix, temp_dir, deck_name):
 
 def create_anki_deck(deck_name, anki_output_file, question_images, answer_images, all_media_files):
     """使用圖片正反面建立Anki .apkg檔案。"""
-    deck_id = stable_anki_id(deck_name, "deck")
-    my_model = build_anki_model(deck_name)
-    my_deck = genanki.Deck(deck_id, deck_name)
+    # 牌組名只留日期；筆記 GUID 與圖檔名仍用完整檔名，避免同日期的不同考題互相覆蓋
+    anki_name = anki_deck_name(deck_name)
+    deck_id = stable_anki_id(anki_name, "deck")
+    my_model = build_anki_model()
+    my_deck = genanki.Deck(deck_id, anki_name)
 
     for q_num, q_filename in sorted(question_images.items()):
         if q_num in answer_images:
@@ -351,7 +417,6 @@ def create_anki_deck(deck_name, anki_output_file, question_images, answer_images
 def process_pdf(
     pdf_path,
     progress=None,
-    task_id=None,
     step_task_ids=None,
     overall_task_id=None,
     progress_label=None,
@@ -373,11 +438,7 @@ def process_pdf(
     try:
         doc = fitz.open(pdf_path)
         
-        if progress and task_id is not None:
-            progress.update(task_id, description=f"{deck_name} | 定位問題與答案區域")
-        q_regions, a_regions = find_markers_and_regions(doc)
-        if progress and task_id is not None:
-            progress.advance(task_id)
+        q_regions, a_regions, warnings = find_markers_and_regions(doc)
         complete_pdf_step(
             progress,
             step_task_ids,
@@ -387,11 +448,7 @@ def process_pdf(
             step_label_prefix,
         )
 
-        if progress and task_id is not None:
-            progress.update(task_id, description=f"{deck_name} | 擷取問題圖片")
         question_images, q_media = extract_images(doc, q_regions, "Q", temp_dir, deck_name)
-        if progress and task_id is not None:
-            progress.advance(task_id)
         complete_pdf_step(
             progress,
             step_task_ids,
@@ -401,11 +458,7 @@ def process_pdf(
             step_label_prefix,
         )
 
-        if progress and task_id is not None:
-            progress.update(task_id, description=f"{deck_name} | 擷取答案圖片")
         answer_images, a_media = extract_images(doc, a_regions, "A", temp_dir, deck_name)
-        if progress and task_id is not None:
-            progress.advance(task_id)
         complete_pdf_step(
             progress,
             step_task_ids,
@@ -415,17 +468,9 @@ def process_pdf(
             step_label_prefix,
         )
         
-        if progress and task_id is not None:
-            progress.update(task_id, description=f"{deck_name} | 產生 Anki 卡片")
         all_media_files = q_media + a_media
-        report = build_card_report(question_images, answer_images)
+        report = build_card_report(question_images, answer_images, warnings=warnings)
         num_cards = create_anki_deck(deck_name, anki_output_file, question_images, answer_images, all_media_files)
-        if progress and task_id is not None:
-            progress.advance(task_id)
-            progress.update(
-                task_id,
-                description=f"{deck_name} | 完成 {num_cards} 張卡片",
-            )
         complete_pdf_step(
             progress,
             step_task_ids,
@@ -444,14 +489,15 @@ def process_pdf(
         )
 
     except Exception as e:
-        if progress and task_id is not None:
-            progress.update(task_id, description=f"{deck_name} | 處理失敗")
-        output_console.print(f"[bold red]處理 '{pdf_path}' 時發生嚴重錯誤:[/] {e}")
+        error = str(e)
+        if os.path.exists(anki_output_file):
+            error += f"（{anki_output_file} 是先前的舊檔，這次沒有更新）"
         report = CardReport(
             num_cards=0,
             missing_answers=[],
             missing_questions=[],
-            wrong_card_count=True,
+            wrong_card_count=False,
+            error=error,
         )
         return ProcessingResult(
             deck_name=deck_name,

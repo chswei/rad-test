@@ -26,10 +26,10 @@ This is a radiology examination PDF to Anki flashcard converter. The main script
 
 ## Key Components
 
-- **Marker detection**: Recognizes Q/A patterns like "Q1", "A1" and special format "編號:xx"
-- **Image extraction**: Crops PDF regions at 200 DPI resolution and merges multi-part content
+- **Marker detection**: Each page belongs to one main marker: the largest "Q1"/"A1"-style token in the top-left area, falling back to the special answer format "編號:xx". Unmarked pages, non-contiguous pages and competing markers are reported as warnings
+- **Image extraction**: Renders whole pages (DPI set by `IMAGE_DPI`) and merges multi-page questions/answers
 - **Anki generation**: Creates image-to-image flashcards using genanki library; card backs show both question and answer images
-- **Stable Anki identity**: Deck/model IDs and note GUIDs are deterministic so reruns import consistently
+- **Stable Anki identity**: Deck/model IDs and note GUIDs are deterministic so reruns import consistently. All decks share one fixed note type; do not change `ANKI_MODEL_ID`, its name, fields or templates
 
 ## Configuration
 
