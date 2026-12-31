@@ -241,6 +241,35 @@ hr {
   border-top: 1px solid #444;
   margin: 12px 0;
 }
+/* 答案圖下方的筆記：不論有沒有 .radquiz 外框，一律置左並保留相同的左右留白 */
+.answer {
+  --note-pad: clamp(20px, 4vw, 64px);
+  padding: 0 var(--note-pad) 24px;
+  text-align: left;
+  line-height: 1.5;
+}
+.answer .radquiz {
+  padding: 0 !important;
+}
+.answer :is(h1, h2, h3, h4, p, li, div, th, td) {
+  text-align: left !important;
+}
+.answer :is(ul, ol) {
+  margin: 0.5em 0;
+  padding-left: 1.5em;
+}
+.answer li :is(ul, ol) {
+  margin: 0;
+}
+.answer img {
+  margin: 12px 0;
+}
+/* 答案圖本身維持置中，寬度不受筆記留白限制 */
+.answer > img:first-child {
+  margin: 0 0 0 50%;
+  max-width: calc(100% + 2 * var(--note-pad));
+  transform: translateX(-50%);
+}
 """)
 
 

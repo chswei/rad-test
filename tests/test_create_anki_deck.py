@@ -67,6 +67,17 @@ def test_anki_card_back_shows_question_and_answer_images():
     assert template["afmt"].index("{{QuestionImage}}") < template["afmt"].index("{{AnswerImage}}")
 
 
+def test_notes_below_answer_share_one_left_aligned_padded_layout():
+    css = decker.build_anki_model().css
+    [answer] = re.findall(r"^\.answer \{(.*?)\}", css, re.S | re.M)
+    [radquiz] = re.findall(r"^\.answer \.radquiz \{(.*?)\}", css, re.S | re.M)
+
+    assert "text-align: left" in answer
+    assert "padding: 0 var(--note-pad)" in answer
+    # 有外框的筆記不可再疊加自己的留白
+    assert "padding: 0 !important" in radquiz
+
+
 def make_doc(pages):
     """每頁為 (x, y, 字級, 文字) 的列表。"""
     doc = decker.fitz.open()
